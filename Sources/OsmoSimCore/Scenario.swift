@@ -12,7 +12,7 @@ import Foundation
 /// - `pulse`    fault, seconds       开关型故障持续 N 秒(不等它结束, 想等就再接 wait)
 /// - `set`      faults               改故障(局部字段)
 /// - `reset`                         清掉全部故障
-/// - `config`   config               改码流(局部字段)
+/// - `config`   config               改码流 / 机型(局部字段)
 /// - `rotate` / `keyframe`
 /// - `reboot`   seconds              模拟相机重启
 /// - `repeat`   times, steps         重复一组步骤
@@ -44,6 +44,8 @@ public struct ConfigPatch: Codable {
     public var keyframeIntervalSeconds: Double?
     public var fragmentPayload: Int?
     public var videoSeqStart: UInt16?
+    /// 机型: "pocket3" / "pocket4" / "action5Pro"。
+    public var model: CameraModel?
 
     public func apply(to c: inout CameraConfig) {
         if let v = name { c.name = v }
@@ -54,6 +56,7 @@ public struct ConfigPatch: Codable {
         if let v = keyframeIntervalSeconds { c.keyframeIntervalSeconds = v }
         if let v = fragmentPayload { c.fragmentPayload = v }
         if let v = videoSeqStart { c.videoSeqStart = v }
+        if let v = model { c.model = v }
     }
 }
 

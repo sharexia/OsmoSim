@@ -152,6 +152,26 @@ curl -s -XPOST localhost:8730/scenario/builtin -d '{"name":"混沌 20 轮"}'
 curl -s localhost:8730/scenario
 ```
 
+## 相机控制命令(只控制链路)
+
+产品默认方式是"相机推 RTMP + App 对同一台相机另开一条只控制的 DUML 链路"调参数、动云台。OsmoSim 的 DUML 一侧按 2026-12-03 / 12-04 真机命令表回这些命令，并记下收到了什么：
+
+- **参数**（发给 `0x01`）：白平衡 `02/2C`、EV `02/2E`、Pro 开关与查询 `02/8E`（参数 `0x0000`）、曝光模式 `02/1E`、ISO `02/2A`、快门 `02/28`、变焦 `02/B8`、对焦模式 `02/24`、点按对焦四连发 `02/22 → 02/30 → 02/68 → 02/32`。
+- **Pro 门控**：曝光模式、ISO、快门、对焦模式在 Pro 关时回 `E3`、状态不变；白平衡、EV、变焦、点按对焦不需要 Pro。`02/8E` 查询回真实的 Pro 状态（App 的相机模块心跳就是它）。Pocket 3 开关 Pro 的回包按真机晚约 0.4 秒。
+- **云台**（发给 `0x04`）：模式 `04/4C`（含 `FE 08` 回中、`FE 09` 翻转）、参数 `04/50`（俯仰锁定、跟随速度，可设可读）、转角 `04/14` 与摇杆 `04/01` 是通知帧不回。相对转角偏航正值 Pocket 3 右转、Pocket 4 左转，OsmoSim 已按机型换算成"从机身后方看"的朝向。Action 5 Pro 没有云台，云台命令不回。
+- **机型**（「联调设置」或 `POST /config {"model":"pocket4"}`）：`pocket3`（默认，不发 `09/A8` 就没有视频）、`pocket4` / `action5Pro`（注册后不等 `09/A8` 自己推预览）。变焦 1× 原始值 Pocket 217、Action 126。
+- **看得见**：画面色条下方三行叠字是相机当前状态（Pro、曝光、EV、白平衡、变焦、对焦、云台朝向），第四行是最近一条控制命令和回包，手机上看画面就知道命令生效没有。界面左栏「相机控制」、「控制命令」页列出最近 50 条（心跳查询、摇杆连发合并成一条）。
+- **控制故障**（「手动故障」页或 `POST /faults`）：`controlReplyDelayMs` 回包再晚 N 毫秒；`controlDropReplies` 接下来 K 个回包丢掉（命令照样执行）；`controlErrorCode` 一律回这个错误码、不执行；`controlStuck` 相机模块卡住（发给 `0x01` 的命令不执行不回、APP 声明照回，App 重建会话后自动解除，对应真机 Pocket 3 / 4 各出现过一次的卡住）。
+
+```bash
+curl -s "localhost:8730/control?since=0"            # 相机状态 + 收到的控制命令
+curl -s -XPOST localhost:8730/control/reset          # 参数 / 云台回到机型默认值
+curl -s -XPOST localhost:8730/config -d '{"model":"pocket4"}'
+curl -s -XPOST localhost:8730/faults -d '{"controlStuck":true}'
+```
+
+没模拟的：状态推送（`cam_expo_param` 等，App 现在只在 Debug 探针里看）；Pocket 4 的预览实为 H.265，这里仍出 H.264。
+
 ## 判定从哪一侧看
 
 场景判定只看假相机这一侧能观察到的事。其中"App 收流中"要同时满足三条：视频在发、App 的 ACK 在跟、App 6 秒内没有恢复动作（补发开预览、重建会话、重连 TCP）。第三条是必需的：帧拼不出来时 App 照样回 ACK，但 App 只在收不到帧时才做这些恢复动作；收不到帧时两次恢复动作最多隔约 4 秒，所以门槛取 6 秒。表现矩阵另外要求判到收流后再连续保持 5 秒。

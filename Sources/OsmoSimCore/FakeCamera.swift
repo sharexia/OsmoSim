@@ -92,12 +92,23 @@ public final class FakeCamera: @unchecked Sendable {
     private var wasStreaming = false
     private var wasAlive = false
     private var loggedSubscribe = false
+    // ── 控制命令(参数 / 云台) ──
+    private var control = CameraControl()
+    private var controlLog: [ControlRecord] = []
+    private var nextControlId = 1
+    private var controlCommands = 0
+    private static let controlLogCapacity = 300
+    /// 叠在视频上的相机状态行。编码队列读、相机队列写, 用锁隔开(状态里有字典和字符串, 不能像 faults 那样裸读)。
+    private let overlayLock = NSLock()
+    private var overlayStatus: [String] = []
 
     public init() {
         encoder.onFrame = { [weak self] frame in
             self?.queue.async { self?.sendVideo(frame) }
         }
         encoder.overlayLines = { [weak self] in self?.overlayLines() ?? [] }
+        encoder.statusLines = { [weak self] in self?.statusOverlay() ?? [] }
+        refreshOverlay()
     }
 
     // MARK: - 公开接口
@@ -163,6 +174,12 @@ public final class FakeCamera: @unchecked Sendable {
         if running && (old.tcpPort != newValue.tcpPort || old.udpPort != newValue.udpPort || old.bindAddress != newValue.bindAddress) {
             closeTcp(stopListener: true); closeUdp()
             openTcp(); openUdp()
+        }
+        if old.model != newValue.model {
+            control = CameraControl(model: newValue.model)
+            refreshOverlay()
+            events.add(.command, "机型 \(old.model.title) → \(newValue.model.title)(相机控制状态按新机型复位)")
+            if session?.registered == true { startSelfPushIfNeeded() }
         }
     }
 
@@ -289,6 +306,23 @@ public final class FakeCamera: @unchecked Sendable {
         queue.sync { makeSnapshot() }
     }
 
+    /// 相机控制状态与收到的控制命令(id > since 的; 合并过的记录 id 不变, 想看最新的合并计数就传 0)。
+    public func controlReport(since: Int = 0) -> ControlReport {
+        queue.sync {
+            ControlReport(model: config.model, state: control.state, summary: control.state.summaryLines,
+                          commandsReceived: controlCommands, commands: controlLog.filter { $0.id > since })
+        }
+    }
+
+    /// 相机参数与云台回到当前机型的默认值(Pro 关、自动曝光、自动白平衡、1×、跟随、朝前)。
+    public func resetControl() {
+        queue.async {
+            self.control = CameraControl(model: self.config.model)
+            self.refreshOverlay()
+            self.events.add(.command, "相机控制状态复位(\(self.config.model.title) 默认值)")
+        }
+    }
+
     // MARK: - 故障生效
 
     private func applyFaults(_ newValue: FaultState, reason: String) {
@@ -338,6 +372,10 @@ public final class FakeCamera: @unchecked Sendable {
         if f.ackWindowPackets > 0 { parts.append("按 ACK 控速 \(f.ackWindowPackets) 包") }
         if f.uplinkLossPercent > 0 { parts.append(String(format: "上行丢包%.0f%%", f.uplinkLossPercent)) }
         if f.garbagePercent > 0 { parts.append(String(format: "畸形包%.0f%%", f.garbagePercent)) }
+        if f.controlReplyDelayMs > 0 { parts.append("控制回包延迟\(f.controlReplyDelayMs)ms") }
+        if f.controlDropReplies > 0 { parts.append("丢控制回包×\(f.controlDropReplies)") }
+        if f.controlErrorCode != 0 { parts.append(String(format: "控制回错误码 %02X", f.controlErrorCode & 0xFF)) }
+        if f.controlStuck { parts.append("相机模块卡住") }
         return parts.isEmpty ? "无故障" : parts.joined(separator: " · ")
     }
 
@@ -399,6 +437,21 @@ public final class FakeCamera: @unchecked Sendable {
         // 在编码队列上调用; 读 faults 只做展示, 不加锁的竞态可接受
         let text = Self.describe(faults)
         return text == "无故障" ? [] : [text]
+    }
+
+    /// 在编码队列上调用。
+    private func statusOverlay() -> [String] {
+        overlayLock.lock(); defer { overlayLock.unlock() }
+        return overlayStatus
+    }
+
+    /// 相机状态或控制记录变了就重算叠字: 三行状态 + 最近一条控制命令, 手机上看画面就知道命令生效没有。
+    private func refreshOverlay() {
+        var lines = control.state.summaryLines
+        if let last = controlLog.last {
+            lines.append("最近 \(last.command) \(last.meaning) → \(last.reply)")
+        }
+        overlayLock.lock(); overlayStatus = lines; overlayLock.unlock()
     }
 
     // MARK: - TCP 7001
@@ -599,10 +652,35 @@ public final class FakeCamera: @unchecked Sendable {
         let detail = String(format: "会话 0x%04x 基序号 0x%04x 来自 %@", id, base, s.endpoint)
         events.add(.session, replaced == nil ? "新会话 #\(sessions): \(detail)" : "App 重建会话 #\(sessions): \(detail)")
         for other in udpFlows where other !== flow { other.cancel() }
+        if faults.controlStuck {
+            // 真机两次卡住都是重开会话后恢复(Pocket 4 靠 App 的相机模块心跳自动重建, Pocket 3 手动重开)
+            faults.controlStuck = false
+            events.add(.fault, "新会话: 相机模块恢复处理命令")
+        }
+    }
+
+    /// Pocket 4 / Action 5 Pro 注册后不等 09/A8 就推预览(只控制链路上也停不掉); Pocket 3 不发开预览就没有视频。
+    private func startSelfPushIfNeeded() {
+        guard config.model.pushesPreviewWithoutEnable, var s = session, s.registered, !s.enabled else { return }
+        s.enabled = true
+        s.needsKeyframe = true
+        session = s
+        encoder.requestKeyframe()
+        events.add(.session, "\(config.model.title) 注册后不等 09/A8 自己推预览")
+    }
+
+    private func markRegistered() {
+        guard session?.registered == false else { return }
+        session?.registered = true
+        startSelfPushIfNeeded()
     }
 
     private func handleCommand(_ frame: DumlFrame) {
         guard session != nil else { return }
+        if CameraControl.handles(frame) {
+            handleControl(frame)
+            return
+        }
         switch (frame.cmdSet, frame.cmdId) {
         case (0x07, 0x07):
             identityRequests += 1
@@ -619,10 +697,10 @@ public final class FakeCamera: @unchecked Sendable {
                 events.add(.fault, "身份校验 07/07 → 不回")
             }
         case (0x00, 0x81):
-            session?.registered = true
             events.add(.command, "App 注册 00/81")
+            markRegistered()
         case (0x00, 0x88):
-            session?.registered = true
+            markRegistered()
             lastPresenceAt = Date()
             reply(to: frame, payload: Data([0x18, 0x00, 0x00, 0x00]))
         case (0x00, 0x99):
@@ -632,7 +710,7 @@ public final class FakeCamera: @unchecked Sendable {
             }
         case (0x03, 0xDA):
             break
-        case (0x02, 0x68), (0x02, 0x09):
+        case (0x02, 0x09):
             reply(to: frame, payload: Data([0x00]))
         case (0x09, 0xA8):
             enables += 1
@@ -653,13 +731,52 @@ public final class FakeCamera: @unchecked Sendable {
         }
     }
 
-    private func reply(to frame: DumlFrame, payload: Data) {
-        let delay = faults.replyDelayMs
+    /// 参数 / 云台命令: 交给 CameraControl 决定执行与否、回什么, 再记下来给界面和控制口看。
+    private func handleControl(_ frame: DumlFrame) {
+        controlCommands += 1
+        let result = control.process(frame, faults: &faults)
+        recordControl(frame, result)
+        refreshOverlay()
+        if let payload = result.reply { reply(to: frame, payload: payload, extraDelayMs: result.delayMs) }
+    }
+
+    /// 连续相同的命令(App 心跳查询)和摇杆 25 Hz 连发合并成一条, 免得刷掉别的记录; 只有新起一条时才写事件。
+    private func recordControl(_ frame: DumlFrame, _ r: ControlResult) {
+        let receiver = String(format: "0x%02x", frame.receiver)
+        let payload = frame.payload.hex
+        let isStick = frame.cmdSet == 0x04 && frame.cmdId == 0x01
+        if var last = controlLog.last, last.receiver == receiver, last.command == frame.command,
+           isStick || (last.payload == payload && last.reply == r.replyText) {
+            last.time = Date()
+            last.count += 1
+            last.payload = payload
+            last.meaning = r.meaning
+            last.reply = r.replyText
+            last.note = r.note
+            controlLog[controlLog.count - 1] = last
+            return
+        }
+        controlLog.append(ControlRecord(id: nextControlId, time: Date(), receiver: receiver, command: frame.command,
+                                        payload: payload, meaning: r.meaning, reply: r.replyText, note: r.note, count: 1))
+        nextControlId += 1
+        if controlLog.count > Self.controlLogCapacity { controlLog.removeFirst(controlLog.count - Self.controlLogCapacity) }
+        let injected = r.replyText.hasPrefix("丢弃") || r.replyText.contains("卡住") || r.note?.contains("注入错误码") == true
+        events.add(injected ? .fault : .command,
+                   "控制 \(frame.command) → \(receiver) \(payload): \(r.meaning) → \(r.replyText)\(r.note.map { "(\($0))" } ?? "")")
+    }
+
+    /// 回包 DUML 帧: 收发方对调、序号照抄、标志 0x80。
+    static func replyFrame(to frame: DumlFrame, payload: Data) -> DumlFrame {
+        DumlFrame(sender: frame.receiver, receiver: frame.sender, seq: frame.seq, flags: 0x80,
+                  cmdSet: frame.cmdSet, cmdId: frame.cmdId, payload: payload)
+    }
+
+    private func reply(to frame: DumlFrame, payload: Data, extraDelayMs: Int = 0) {
+        let delay = faults.replyDelayMs + max(0, extraDelayMs)
         let sessionId = session?.id
         let send = { [weak self] in
             guard let self, var s = self.session, s.id == sessionId else { return }
-            let out = DumlFrame(sender: frame.receiver, receiver: frame.sender, seq: frame.seq, flags: 0x80,
-                                cmdSet: frame.cmdSet, cmdId: frame.cmdId, payload: payload)
+            let out = Self.replyFrame(to: frame, payload: payload)
             s.replySeq &+= 8
             s.replyCounter &+= 1
             var body = Data(capacity: 12 + 13 + payload.count)
@@ -882,6 +999,10 @@ public final class FakeCamera: @unchecked Sendable {
         snap.bindAddress = config.bindAddress
         snap.resolution = "\(config.width)x\(config.height)"
         snap.faults = faults
+        snap.model = config.model
+        snap.control = control.state
+        snap.controlCommands = controlCommands
+        snap.recentControl = Array(controlLog.suffix(50))
         snap.activePulses = pulseEnds.map { String(format: "%@ 剩 %.0fs", $0.key.title, max(0, $0.value.timeIntervalSince(now))) }
         snap.lastPacketAgo = lastPacketAt.map { now.timeIntervalSince($0) }
         snap.lastPresenceAgo = lastPresenceAt.map { now.timeIntervalSince($0) }

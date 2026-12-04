@@ -19,6 +19,8 @@ public final class TestPatternEncoder: @unchecked Sendable {
     public var onFrame: ((Frame) -> Void)?
     /// 画在图上的附加行(当前故障等)。在编码队列上调用。
     public var overlayLines: (() -> [String])?
+    /// 画在色条下方的相机状态行(参数 / 云台 / 最近一条控制命令)。在编码队列上调用。
+    public var statusLines: (() -> [String])?
 
     private let queue = DispatchQueue(label: "osmosim.encoder")
     private var session: VTCompressionSession?
@@ -208,6 +210,11 @@ public final class TestPatternEncoder: @unchecked Sendable {
                  x: CGFloat(w) * 0.06, y: CGFloat(h) * 0.40, color: CGColor(gray: 0.85, alpha: 1))
         drawText(ctx, "OsmoSim · \(label)", size: base * 0.045, x: CGFloat(w) * 0.06, y: CGFloat(h) * 0.31,
                  color: CGColor(red: 0.5, green: 0.8, blue: 1, alpha: 1))
+        // 色条与时钟之间: 手机上看画面就能确认控制命令有没有生效
+        for (i, line) in (statusLines?() ?? []).prefix(4).enumerated() {
+            drawText(ctx, line, size: base * 0.03, x: CGFloat(w) * 0.06, y: CGFloat(h) * (0.81 - 0.045 * CGFloat(i)),
+                     color: CGColor(red: 0.45, green: 1, blue: 0.85, alpha: 1))
+        }
         let extra = overlayLines?() ?? []
         for (i, line) in extra.prefix(4).enumerated() {
             drawText(ctx, line, size: base * 0.04, x: CGFloat(w) * 0.06, y: CGFloat(h) * (0.22 - 0.06 * CGFloat(i)),

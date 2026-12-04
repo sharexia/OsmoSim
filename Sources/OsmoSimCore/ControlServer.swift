@@ -11,7 +11,10 @@ import Network
 ///   POST /pulse         {"fault":"blackhole","seconds":8}
 ///   POST /action        {"name":"rotate"|"keyframe"|"reboot","seconds":10}
 ///   GET  /config                       当前码流配置
-///   POST /config        ConfigPatch
+///   POST /config        ConfigPatch    含机型 {"model":"pocket3"|"pocket4"|"action5Pro"}
+///   GET  /control?since=<id>           相机参数 / 云台状态 + 收到的控制命令(增量)
+///   POST /control/reset                相机参数 / 云台回到机型默认值
+///   控制命令的故障(controlReplyDelayMs / controlDropReplies / controlErrorCode / controlStuck)走 POST /faults
 ///   GET  /scenarios                    内置场景名
 ///   POST /scenario      Scenario JSON  开跑自定义场景
 ///   POST /scenario/builtin {"name":"..."}
@@ -177,6 +180,11 @@ public final class ControlServer: @unchecked Sendable {
                 camera.moveAddress(to: target, outage: a.seconds ?? 5)
             default: return error(400, "未知动作 \(a.name)")
             }
+            return json(["ok": true])
+        case ("GET", "/control"):
+            return json(camera.controlReport(since: Int(r.query["since"] ?? "0") ?? 0))
+        case ("POST", "/control/reset"):
+            camera.resetControl()
             return json(["ok": true])
         case ("GET", "/config"):
             return json(camera.currentConfig)

@@ -24,6 +24,8 @@ public struct CameraConfig: Codable, Equatable {
     public var videoSeqStart: UInt16? = nil
     /// 只在这个本机地址上监听; nil 表示所有地址。"相机换 IP"靠改它: 旧地址上的连接随即被拒。
     public var bindAddress: String? = nil
+    /// 模拟的机型: 决定注册后是否不等 09/A8 就自推预览、变焦倍率编码、有没有云台。默认 Pocket 3(与原行为一致)。
+    public var model: CameraModel = .pocket3
 
     public init() {}
 
@@ -34,6 +36,32 @@ public struct CameraConfig: Codable, Equatable {
         d.append(ssid.prefix(255))
         return d
     }
+}
+
+/// 模拟的相机型号(2026-12-03 / 12-04 真机实测过的三台)。
+public enum CameraModel: String, Codable, CaseIterable {
+    case pocket3, pocket4, action5Pro
+
+    public var title: String {
+        switch self {
+        case .pocket3: return "Pocket 3"
+        case .pocket4: return "Pocket 4"
+        case .action5Pro: return "Action 5 Pro"
+        }
+    }
+
+    /// 注册后不等 09/A8 就自己推预览: Pocket 4、Action 5 Pro 在只控制链路上也推约 4 Mbps 预览, 停不掉;
+    /// Pocket 3 不发开预览就一个视频包都没有。
+    public var pushesPreviewWithoutEnable: Bool { self != .pocket3 }
+
+    /// 变焦 1× 对应的 02/B8 原始值, 2× 是两倍: Pocket 3 / 4 是 217, Action 5 Pro 是 126。
+    public var zoomUnit: UInt16 { self == .action5Pro ? 126 : 217 }
+
+    /// Action 5 Pro 没有云台。
+    public var hasGimbal: Bool { self != .action5Pro }
+
+    /// 云台相对转角 04/14 偏航正值的实际方向(从机身后方看, +1 = 右转): Pocket 3 右转, Pocket 4 左转。
+    public var relativeYawSign: Double { self == .pocket4 ? -1 : 1 }
 }
 
 // MARK: - 故障
@@ -128,6 +156,17 @@ public struct FaultState: Codable, Equatable {
     /// 每发一帧, 按这个比例额外夹带一个畸形包(种类随机)。
     public var garbagePercent: Double = 0
 
+    // ── 控制命令(参数 / 云台, 见 CameraControl) ──
+    /// 控制命令回包再晚这么多毫秒(叠加在 replyDelayMs 之上)。
+    public var controlReplyDelayMs = 0
+    /// 接下来 N 个控制命令照常执行, 但回包丢掉(App 看到的是超时)。
+    public var controlDropReplies = 0
+    /// 非 0 时控制命令一律不执行, 回这个错误码(如 0xE0、0xE3)。
+    public var controlErrorCode = 0
+    /// 相机模块卡住: 发给 0x01 的命令不执行也不回, APP 声明 00/88 照回; App 重建会话(新握手)后自动解除。
+    /// 对应真机 Pocket 3 / Pocket 4 各出现过一次的"命令通道单独卡住"。
+    public var controlStuck = false
+
     public init() {}
 }
 
@@ -156,6 +195,10 @@ public struct FaultPatch: Codable {
     public var ackWindowPackets: Int?
     public var uplinkLossPercent: Double?
     public var garbagePercent: Double?
+    public var controlReplyDelayMs: Int?
+    public var controlDropReplies: Int?
+    public var controlErrorCode: Int?
+    public var controlStuck: Bool?
 
     public init(blackhole: Bool? = nil, videoPaused: Bool? = nil, windowPaused: Bool? = nil, ignoreHandshake: Bool? = nil,
                 identity: IdentityMode? = nil, ignoreEnables: Int? = nil, stallSessions: Int? = nil, replyDelayMs: Int? = nil,
@@ -163,7 +206,8 @@ public struct FaultPatch: Codable {
                 duplicatePercent: Double? = nil, reorderPercent: Double? = nil, delayMs: Int? = nil, jitterMs: Int? = nil,
                 corruptPercent: Double? = nil, dropParameterSets: Bool? = nil, recovery: RecoveryMode? = nil,
                 warmupSeconds: Double? = nil, ackWindowPackets: Int? = nil, uplinkLossPercent: Double? = nil,
-                garbagePercent: Double? = nil) {
+                garbagePercent: Double? = nil, controlReplyDelayMs: Int? = nil, controlDropReplies: Int? = nil,
+                controlErrorCode: Int? = nil, controlStuck: Bool? = nil) {
         self.blackhole = blackhole
         self.videoPaused = videoPaused
         self.windowPaused = windowPaused
@@ -187,6 +231,10 @@ public struct FaultPatch: Codable {
         self.ackWindowPackets = ackWindowPackets
         self.uplinkLossPercent = uplinkLossPercent
         self.garbagePercent = garbagePercent
+        self.controlReplyDelayMs = controlReplyDelayMs
+        self.controlDropReplies = controlDropReplies
+        self.controlErrorCode = controlErrorCode
+        self.controlStuck = controlStuck
     }
 
     public func apply(to s: inout FaultState) {
@@ -213,6 +261,10 @@ public struct FaultPatch: Codable {
         if let v = ackWindowPackets { s.ackWindowPackets = v }
         if let v = uplinkLossPercent { s.uplinkLossPercent = v }
         if let v = garbagePercent { s.garbagePercent = v }
+        if let v = controlReplyDelayMs { s.controlReplyDelayMs = v }
+        if let v = controlDropReplies { s.controlDropReplies = v }
+        if let v = controlErrorCode { s.controlErrorCode = v }
+        if let v = controlStuck { s.controlStuck = v }
     }
 }
 
@@ -301,6 +353,15 @@ public struct SimSnapshot: Codable, Equatable {
     public var resolution = ""
     public var faults = FaultState()
     public var activePulses: [String] = []
+
+    // ── 控制命令 ──
+    public var model: CameraModel = .pocket3
+    /// 相机当前参数与云台状态。
+    public var control = ControlState()
+    /// 收到的控制命令条数(含合并掉的)。
+    public var controlCommands = 0
+    /// 最近的控制命令(最多 50 条, 连续相同的合并); 完整列表见 GET /control。
+    public var recentControl: [ControlRecord] = []
 
     public init() {}
 }

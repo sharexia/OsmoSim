@@ -12,6 +12,7 @@ struct ContentView: View {
                 .frame(minWidth: 330, idealWidth: 360, maxWidth: 420)
             TabView {
                 ManualFaultsView().tabItem { Text("手动故障") }
+                ControlCommandsView().tabItem { Text("控制命令") }
                 ScenarioView().tabItem { Text("自动场景") }
                 EventsView().tabItem { Text("事件") }
                 SetupView().tabItem { Text("联调设置") }
@@ -80,6 +81,28 @@ struct StatusPanel: View {
                         StatusRow("ACK 控速停发的帧", "\(s.flowBlockedFrames)")
                         StatusRow("夹带的畸形包", "\(s.garbageSent)")
                         StatusRow("监听地址", s.bindAddress ?? "全部")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                GroupBox("相机控制 · \(s.model.title)") {
+                    let c = s.control
+                    VStack(alignment: .leading, spacing: 4) {
+                        StatusRow("Pro", c.pro ? "开" : "关")
+                        StatusRow("曝光", c.exposureText)
+                        StatusRow("EV / 白平衡", "\(c.evText) / \(c.whiteBalanceText)")
+                        StatusRow("变焦 / 对焦", "\(c.zoomText) / \(c.focusText)")
+                        if c.model.hasGimbal {
+                            StatusRow("云台", "\(c.gimbalModeText) · 速度\(c.followSpeedText)\(c.gimbalFlipped ? " · 自拍朝向" : "")")
+                            StatusRow("朝向(机身后方看)", c.poseText)
+                        } else {
+                            StatusRow("云台", "无")
+                        }
+                        StatusRow("控制命令", "\(s.controlCommands)")
+                        if let last = s.recentControl.last {
+                            Text("最近 \(last.command) \(last.meaning) → \(last.reply)")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -186,6 +209,21 @@ struct ManualFaultsView: View {
                 Toggle("关闭 UDP 9004(端口不可达)", isOn: model.fault(\.udpClosed))
             }
 
+            Section("控制命令(参数 / 云台, 只控制链路)") {
+                Stepper("控制命令回包再晚 \(model.faults.controlReplyDelayMs) ms", value: model.fault(\.controlReplyDelayMs), in: 0...10000, step: 500)
+                    .help("叠加在上面的命令回包延迟之上; App 只控制模式的命令超时是 3 秒, 心跳查询 2 秒")
+                Stepper("接下来 \(model.faults.controlDropReplies) 个控制回包丢掉(命令照样执行)",
+                        value: model.fault(\.controlDropReplies), in: 0...20)
+                Picker("控制命令回错误码(不执行)", selection: model.fault(\.controlErrorCode)) {
+                    Text("正常").tag(0)
+                    Text("E0(不支持)").tag(0xE0)
+                    Text("E3(未开 Pro)").tag(0xE3)
+                    Text("01").tag(0x01)
+                }
+                Toggle("相机模块卡住: 发给 0x01 的命令不执行不回, APP 声明照回(App 重建会话后自动解除)", isOn: model.fault(\.controlStuck))
+                Button("相机参数 / 云台复位到机型默认值") { model.camera.resetControl() }
+            }
+
             Section("网络劣化") {
                 SliderRow(title: "丢包", value: model.fault(\.lossPercent), range: 0...100, unit: "%")
                 SliderRow(title: "重复", value: model.fault(\.duplicatePercent), range: 0...50, unit: "%")
@@ -236,6 +274,49 @@ struct SliderRow: View {
             Text(title).frame(width: 70, alignment: .leading)
             Slider(value: $value, in: range)
             Text("\(Int(value)) \(unit)").monospacedDigit().frame(width: 90, alignment: .trailing)
+        }
+    }
+}
+
+// MARK: - 控制命令
+
+struct ControlCommandsView: View {
+    @EnvironmentObject var model: SimModel
+
+    var body: some View {
+        let s = model.snapshot
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(s.control.summaryLines, id: \.self) { Text($0).font(.system(.callout, design: .monospaced)) }
+                }
+                .textSelection(.enabled)
+                Spacer()
+                Button("复位相机参数 / 云台") { model.camera.resetControl() }
+            }
+            Text("最近 50 条(连续相同的心跳查询、摇杆连发合并成一条); 全部见 GET /control")
+                .font(.caption).foregroundStyle(.secondary)
+            Table(s.recentControl.reversed()) {
+                TableColumn("时间") { r in
+                    Text(EventLog.timeFormatter.string(from: r.time)).foregroundStyle(.secondary)
+                }
+                .width(min: 80, ideal: 90)
+                TableColumn("命令") { r in Text("\(r.command) → \(r.receiver)\(r.count > 1 ? " ×\(r.count)" : "")") }
+                    .width(min: 90, ideal: 120)
+                TableColumn("载荷") { r in Text(r.payload).textSelection(.enabled) }
+                    .width(min: 80, ideal: 150)
+                TableColumn("含义") { r in
+                    VStack(alignment: .leading) {
+                        Text(r.meaning)
+                        if let note = r.note { Text(note).font(.caption).foregroundStyle(.orange) }
+                    }
+                    .textSelection(.enabled)
+                }
+                .width(min: 160, ideal: 280)
+                TableColumn("回包") { r in Text(r.reply).textSelection(.enabled) }
+                    .width(min: 80, ideal: 150)
+            }
+            .font(.system(.callout, design: .monospaced))
         }
     }
 }
@@ -410,6 +491,11 @@ struct SetupView: View {
     var body: some View {
         Form {
             Section("相机") {
+                Picker("机型", selection: model.configBinding(\.model)) {
+                    ForEach(CameraModel.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                Text("Pocket 3 不发开预览 09/A8 就没有视频; Pocket 4 / Action 5 Pro 注册后就自己推预览(只控制链路上也停不掉)。变焦 1× 原始值与有无云台也按机型。")
+                    .font(.caption).foregroundStyle(.secondary)
                 TextField("相机名(热点 SSID, 即身份)", text: model.configBinding(\.name))
                 Text("改名后 App 侧的 -TVUIRLDUMLSimIdentity 也要同步改。").font(.caption).foregroundStyle(.secondary)
                 Stepper("分片载荷 \(model.config.fragmentPayload) 字节", value: model.configBinding(\.fragmentPayload), in: 200...1400, step: 100)
