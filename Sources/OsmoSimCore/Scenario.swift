@@ -763,6 +763,9 @@ public enum BuiltinScenarios {
             ScenarioStep("mark"),
             ScenarioStep("pulse", seconds: 8, fault: .videoPaused),
             ScenarioStep("waitFor", condition: "newSession", timeout: 15),
+            // 重建会话可能发生在视频还停着的最后一刻(真机 App 第 7.9 秒重建、视频第 8 秒才恢复), 新会话开预览后
+            // 视频才出来; 先等收流恢复再判"持续收流", 否则在重建那一刻就判失败, 测的是时序而不是序号回绕。
+            ScenarioStep("waitFor", condition: "streaming", timeout: 15),
             ScenarioStep("hold", seconds: 10, condition: "streaming"),
         ]),
         Scenario(name: "混沌 20 轮", description: "随机故障与时长, 每轮故障结束后 60 秒内必须恢复", steps: [
