@@ -1,2 +1,171 @@
-# OsmoSim
-DJI 设备模拟器
+# OsmoSim — 在 Mac 上伪装 DJI 相机（DUML 预览链路）
+
+给手机上的**真 App** 做断连、卡顿、重建、整场重来、劣化网络、码流异常等测试。真相机很难按需复现这些情况，OsmoSim 可以随时制造，而且每次都一样。
+
+原则：被测的永远是装进手机的那份代码，OsmoSim 只扮演相机和网络。
+
+## 它扮演什么
+
+| 链路 | 行为 |
+|---|---|
+| TCP 7001 | 接受连接，读配对帧 `07/45`，每秒发 1 字节保活 |
+| UDP 9004 | 回握手；发 34 字节窗口包（约 60 次/秒）；回 `07/07` 身份（`00 + 长度 + SSID`）、`00/88`、`02/68`、`09/A8`；收到开预览后出视频 |
+| 视频 | VideoToolbox 实时编 H.264。画面带毫秒时钟、帧号和移动竖条：竖条停住就是定格，手机上的时钟与 Mac 屏幕对比就是端到端延迟。分片格式与真机一致：16 字节帧头 `00 00 01 FF` + 声明长度，12 字节分片头，序号每包 +8 |
+
+协议细节按 2026-12-02 Pocket 3 真机日志与 OpenCine 对齐。`Tests/` 里用真机报文校验了 CRC、帧头和身份格式。
+
+## 运行
+
+```bash
+cd /Users/tvum4pro/Desktop/workzone/Scripts/OsmoSim
+scripts/make-app.sh          # 生成 dist/OsmoSim.app，双击打开
+# 或者直接
+swift run OsmoSim            # 带界面
+swift run OsmoSim --headless --scenario "混沌 20 轮"   # 无界面跑场景，退出码 0 = 通过
+```
+
+第一次运行时 macOS 防火墙会问是否允许 OsmoSim 接受入站连接，**必须点允许**。弹窗没点之前，手机发来的 UDP 会被扣住，表现为 App 日志里 `handshake never acked`。每次重新签名（重新打包）都可能再问一次。
+
+## App 怎么连过来（iOS Debug 包）
+
+1. 手机与 Mac 在同一个局域网，手机能访问 Mac 的地址（界面左下角列出了本机地址）。
+2. 不需要真相机，也不需要在 App 里添加设备。带启动参数启动后，App 会自动在设备列表里放一台虚拟 Pocket 3，名字与 `-TVUIRLDUMLSimIdentity` 相同，接入方式为 Direct。这台虚拟设备视为"已被蓝牙扫到"：
+   - 没有别的设备开着时，它的开关默认打开，App 启动即连。
+   - 开关可以随时手动开或关。
+3. 带启动参数启动 App：
+
+```bash
+xcrun devicectl device process launch --device <UDID> --console --terminate-existing com.tvunetworks.tvuirl -- -TVUIRLDUMLSimHost <Mac IP> -TVUIRLDUMLSimIdentity OsmoSim-0001
+```
+
+`-TVUIRLDUMLSimIdentity` 必须与 OsmoSim「联调设置」里的相机名一致，否则身份校验不过。
+
+`-TVUIRLDUMLSimHost` 可以填 `scan`：这时 App 不连固定地址，而是走真机的找相机流程（解析相机名 → 扫子网 7001 → 身份校验）。测"相机换 IP"必须用这种方式。
+
+入口代码只在 DEBUG 编译，共两处：
+
+- `TVUIRLDJIStreamModule.m` 的 `installSimulatedDeviceIfRequested`：注入虚拟设备，并把它视为"已扫到"。
+- `TVUIRLDUMLSession.m` 的 `startSimulatedJoinToHost:`：跳过蓝牙入网，直连假相机。
+
+## 手动测试
+
+界面「手动故障」页：
+
+- **一键故障**：全静默、视频停、窗口包停、关 TCP、关 UDP、不回握手、相机重启，持续 N 秒后自动恢复。
+- **相机换 IP**：离网 N 秒后只在 Mac 同一块网卡的另一个地址上监听。需要先给 Mac 加一个同网段的空闲地址（`sudo ifconfig en0 alias <IP> 255.255.255.255`，用完 `sudo ifconfig en0 -alias <IP>`），App 要用 `-TVUIRLDUMLSimHost scan` 启动。
+- **相机行为**：
+  - 身份冒充 / 不回。
+  - 忽略接下来 K 次开预览。
+  - 接下来 K 个新会话不出视频。
+  - 回包延迟。
+  - **故障结束后怎样才恢复**：自动恢复 / 须补发开预览 / 须新握手 / 须重连 TCP / 不再出视频（手动复位前一直不出）。全静默、视频停结束时自动生效；关 TCP、丢包这类故障结束后点"按恢复条件结束故障"。
+  - **UDP 晚 N 秒就绪**：故障结束后 TCP 照常，UDP 这 N 秒不收不发。
+  - **按 ACK 控速**：已发未确认的视频包超过 N 个就停发，等 App 的 ACK 追上。真相机是否控速未知，所以两种都要测。
+- **网络劣化**：丢包、重复、乱序、固定延迟、抖动（作用于相机发出的 UDP）；上行丢包（作用于 App 发来的握手、命令和 ACK）。
+- **码流**：转屏（横竖分辨率互换，App 会收到新 SPS）、帧率、码率、坏帧比例、去掉 SPS/PPS、畸形包。
+  - 畸形包每帧按比例夹带一个，种类随机：超大声明长度、声明长度卡在 4MB 上限、残包、未知包类型、长度字段不符、分片位置越界、别的会话号、序号回跳、回包 CRC 错、长度不对的窗口包、整包随机字节。
+
+左栏实时显示 App 这一侧的表现：
+
+- 会话号（变了就是 App 重建了会话）。
+- 开预览次数（多了就是 App 补发了开预览）。
+- TCP 连接数（多了就是 App 整场重来）。
+- ACK 速率、未 ACK 的视频包数。
+- "App 收流中"的判定。
+
+## 自动测试
+
+**场景**：界面「自动场景」页，或控制口 `POST /scenario`。内置场景：
+
+- 冒烟
+- 短断 2 秒
+- 视频停 8 秒
+- 只认新握手
+- 长断 25 秒
+- 相机重启
+- 关 UDP
+- 连续转屏
+- 劣化网络
+- 序号回绕
+- 混沌 20 轮
+- 表现矩阵：两两组合（见下）
+- 相机换 IP
+- 不再出视频：放弃后复位接回
+
+**表现矩阵**：真相机遇到某个事件（重启、进回放、被别的手机占用、过热……）在网络上表现成什么，不上真机测不知道。但 App 扛不扛得住只取决于网络上的表现，所以不按事件逐个模拟，而是把表现拆成 6 个维度，按两两组合生成用例：
+
+| 维度 | 取值 |
+|---|---|
+| 故障形态 | 全静默、视频停、视频+窗口包停、只断 TCP、关 UDP、相机重启、被占用、上行全丢、下行丢 60%、畸形包 40%、码流突变 |
+| 时长 | 2 / 8 / 25 秒 |
+| 怎样才能恢复 | 自动、须补发开预览、须新握手、须重连 TCP、UDP 晚 15 秒就绪 |
+| 节奏 | 单次 / 时断时通（6 轮） |
+| 相机对 ACK | 不看 / 按 ACK 控速 |
+| 背景网络 | 干净 / 下行轻度劣化 / 上行丢 15% |
+
+任意两个维度的任意取值组合都至少出现一次，seed=1 共 55 例，约 1 小时。每例：先等收流 → 施加故障 → 故障结束后 120 秒内须恢复收流。失败不停，跑完汇总。`OsmoSim --list-matrix` 列出用例；场景 JSON 里 `{"do":"matrix","seed":1,"only":[12,37]}` 可以只重跑指定编号。
+
+没放进矩阵的两项：
+- 帧头里的毫秒时间戳：App 的 PTS 用的是包到达时间，不读这个字段。
+- 旧会话残留：App 每次重建会话都换新的 UDP 套接字（随机本地端口），旧会话的包到不了新套接字。"别的会话号的包"放进了畸形包。
+
+场景是 JSON，格式见 `Sources/OsmoSimCore/Scenario.swift` 顶部注释。示例：
+
+```json
+{
+  "name": "短断 5 秒应自愈",
+  "steps": [
+    { "do": "waitFor", "condition": "streaming", "timeout": 90 },
+    { "do": "mark" },
+    { "do": "pulse", "fault": "blackhole", "seconds": 5 },
+    { "do": "wait", "seconds": 5 },
+    { "do": "waitFor", "condition": "streaming", "timeout": 20 }
+  ]
+}
+```
+
+可用条件：
+
+- `streaming` / `notStreaming`
+- `clientAlive` / `clientGone`
+- `newSession` / `noNewSession`
+- `enableAgain`
+- `tcpReconnect`
+
+除上面例子里的步骤外，还有 `matrix`（表现矩阵）、`endOutage`（按恢复条件结束一次故障）、`moveIp`（相机换 IP）。
+
+`newSession`、`enableAgain`、`tcpReconnect` 都是相对最近一个 `mark` 判断的。
+
+**控制口**：只监听 `127.0.0.1:8730`，JSON 进、JSON 出。
+
+```bash
+curl -s localhost:8730/status
+curl -s "localhost:8730/events?since=0"
+curl -s -XPOST localhost:8730/pulse  -d '{"fault":"blackhole","seconds":8}'
+curl -s -XPOST localhost:8730/faults -d '{"lossPercent":5,"jitterMs":40}'
+curl -s -XPOST localhost:8730/faults/reset
+curl -s -XPOST localhost:8730/action -d '{"name":"rotate"}'
+curl -s -XPOST localhost:8730/action -d '{"name":"endOutage"}'
+curl -s -XPOST localhost:8730/action -d '{"name":"moveIp","seconds":5}'   # 不带 address = 同网卡另一个地址; "*" = 所有地址
+curl -s "localhost:8730/matrix?seed=1"
+curl -s -XPOST localhost:8730/scenario/builtin -d '{"name":"混沌 20 轮"}'
+curl -s localhost:8730/scenario
+```
+
+## 判定从哪一侧看
+
+场景判定只看假相机这一侧能观察到的事。其中"App 收流中"要同时满足三条：视频在发、App 的 ACK 在跟、App 6 秒内没有恢复动作（补发开预览、重建会话、重连 TCP）。第三条是必需的：帧拼不出来时 App 照样回 ACK，但 App 只在收不到帧时才做这些恢复动作；收不到帧时两次恢复动作最多隔约 4 秒，所以门槛取 6 秒。表现矩阵另外要求判到收流后再连续保持 5 秒。
+
+判定看的是：
+
+- App 有没有握手、开预览、重建会话、重连 TCP。
+- App 的 ACK 是否跟进。
+
+它看不到 App 内部的事，比如接收端有没有接管画面、capture-guard 有没有切回本机相机。这些要看手机日志（`[TVU-DJI]` 前缀）。
+
+## 局限
+
+- 测不了相机固件自己的行为，例如断网后会不会回到同一个 SSID、IP 是否保持。这类问题仍要靠真机。假相机的行为要拿真机日志校准，不能凭想象写。
+- 不覆盖蓝牙入网：Mac 当 BLE 外设时广播里放不了厂商数据。
+- 真 Pocket 3 不出 IDR、靠帧内刷新；VideoToolbox 做不到，这里用 2 秒 GOP 近似。
+- 换 IP 需要先给 Mac 加别名地址（要 sudo），OsmoSim 只负责在两个地址之间切换监听。
