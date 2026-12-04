@@ -87,6 +87,8 @@ public struct RtmpPublisherStatus: Codable, Equatable {
     public var reconnects = 0
     /// 成功进入推流(收到 Publish.Start)的次数。
     public var publishes = 0
+    /// 同上, 但从进程启动起累计、不随 start 清零: 场景的 rtmpRepublished 用它, App 停了再开推也数得到。
+    public var totalPublishes = 0
     /// 已写进 TCP 的字节。
     public var bytesSent: Int64 = 0
     public var videoFramesSent = 0
@@ -259,6 +261,7 @@ public final class RtmpPublisher: @unchecked Sendable {
     private var connections = 0
     private var reconnects = 0
     private var publishes = 0
+    private var totalPublishes = 0
     private var bytesSent: Int64 = 0
     private var videoFramesSent = 0
     private var audioFramesSent = 0
@@ -802,6 +805,7 @@ public final class RtmpPublisher: @unchecked Sendable {
         guard state == .negotiating else { return }
         state = .streaming
         publishes += 1
+        totalPublishes += 1
         setupWork?.cancel()
         setupWork = nil
         baseMs = mediaNowMs()
@@ -1130,6 +1134,7 @@ public final class RtmpPublisher: @unchecked Sendable {
         s.connections = connections
         s.reconnects = reconnects
         s.publishes = publishes
+        s.totalPublishes = totalPublishes
         s.bytesSent = bytesSent
         s.videoFramesSent = videoFramesSent
         s.audioFramesSent = audioFramesSent

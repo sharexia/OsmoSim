@@ -101,6 +101,8 @@ public final class FakeCamera: @unchecked Sendable {
     /// 叠在视频上的相机状态行。编码队列读、相机队列写, 用锁隔开(状态里有字典和字符串, 不能像 faults 那样裸读)。
     private let overlayLock = NSLock()
     private var overlayStatus: [String] = []
+    /// 配置变了之后在相机队列上回调(SimRig 靠它让蓝牙一侧的机型、相机名跟着走)。
+    private var configObserver: ((CameraConfig) -> Void)?
 
     public init() {
         encoder.onFrame = { [weak self] frame in
@@ -148,6 +150,12 @@ public final class FakeCamera: @unchecked Sendable {
         queue.async { self.applyConfig(newValue) }
     }
 
+    /// 配置每次变化后回调一次(在相机队列上执行, 回调里不要同步等相机队列)。改配置的入口很多
+    /// (界面、控制口、场景、矩阵复位、换 IP), 在这里收口, 跟随方不用逐个入口去接。
+    public func setConfigObserver(_ handler: ((CameraConfig) -> Void)?) {
+        queue.async { self.configObserver = handler }
+    }
+
     /// 横竖屏互换(Pocket 3 转屏时预览在 1280x720 / 720x1280 之间切)。
     public func rotate() {
         queue.async {
@@ -181,6 +189,7 @@ public final class FakeCamera: @unchecked Sendable {
             events.add(.command, "机型 \(old.model.title) → \(newValue.model.title)(相机控制状态按新机型复位)")
             if session?.registered == true { startSelfPushIfNeeded() }
         }
+        configObserver?(newValue)
     }
 
     public func requestKeyframe() {

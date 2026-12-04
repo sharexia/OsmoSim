@@ -363,5 +363,9 @@ public struct SimSnapshot: Codable, Equatable {
     /// 最近的控制命令(最多 50 条, 连续相同的合并); 完整列表见 GET /control。
     public var recentControl: [ControlRecord] = []
 
+    // ── 蓝牙 / RTMP 摘要(SimRig.snapshot 填, 相机自己的快照里为 nil) ──
+    public var ble: BleSummary?
+    public var rtmp: RtmpSummary?
+
     public init() {}
 }

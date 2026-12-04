@@ -3,7 +3,7 @@ import Network
 
 /// 本机控制口: 只监听 127.0.0.1, 给脚本 / CI / Claude 驱动自动测试。请求与响应都是 JSON。
 ///
-///   GET  /status                       状态快照
+///   GET  /status                       状态快照(含 ble / rtmp 摘要)
 ///   GET  /events?since=<id>            事件(增量)
 ///   GET  /faults                       当前故障
 ///   POST /faults        FaultPatch     改故障(只改带了的字段)
@@ -20,9 +20,26 @@ import Network
 ///   POST /scenario/builtin {"name":"..."}
 ///   GET  /scenario                     场景进度与结果
 ///   POST /scenario/stop
+///
+///   蓝牙(BLE 外设):
+///   GET  /ble                          外设状态 + 相机状态机 + 当前设置
+///   POST /ble/config    局部 JSON      只改带了的字段(delays 逐字段合并); 机型两边一起变, cameraName 只跟相机名走
+///   POST /ble/start | /ble/stop | /ble/reset     起停外设; reset = 相机复位(忘掉配对、回 AP、停推流)
+///
+///   RTMP 推流端(蓝牙 startStreaming 时自动开推, 这里可手动):
+///   GET  /rtmp/status
+///   POST /rtmp/start    {"url":"rtmp://主机:端口/应用/流密钥"}
+///   POST /rtmp/stop
+///   POST /rtmp/pulse    {"fault":"stall"|"hold"|"dropAudio"|"dropVideo"|"refuseReconnect","seconds":5}
+///   POST /rtmp/action   {"name":"drop"} 关 TCP(FIN) | {"name":"abort"} 拆 TCP(RST)
+///                       | {"name":"bitrate","kbps":3000} | {"name":"jitter","ms":200}(0 = 关)
+///   POST /rtmp/faults/reset
+///   GET  /rtmp/config
+///   POST /rtmp/config   局部 JSON      RtmpStreamConfig 的字段(分辨率 / 帧率 / 码率即时生效, 音频与 chunk 下次连接生效)
 public final class ControlServer: @unchecked Sendable {
     public let port: UInt16
-    private let camera: FakeCamera
+    private let rig: SimRig
+    private var camera: FakeCamera { rig.camera }
     private let runner: ScenarioRunner
     private let queue = DispatchQueue(label: "osmosim.control")
     private var listener: NWListener?
@@ -34,8 +51,8 @@ public final class ControlServer: @unchecked Sendable {
         return e
     }()
 
-    public init(camera: FakeCamera, runner: ScenarioRunner, port: UInt16 = 8730) {
-        self.camera = camera
+    public init(rig: SimRig, runner: ScenarioRunner, port: UInt16 = 8730) {
+        self.rig = rig
         self.runner = runner
         self.port = port
     }
@@ -143,11 +160,30 @@ public final class ControlServer: @unchecked Sendable {
     private struct PulseRequest: Codable { let fault: PulseFault; let seconds: Double }
     private struct ActionRequest: Codable { let name: String; let seconds: Double?; let address: String? }
     private struct NameRequest: Codable { let name: String }
+    private struct UrlRequest: Codable { let url: String }
+    private struct RtmpPulseRequest: Codable { let fault: RtmpFault; let seconds: Double }
+    private struct RtmpActionRequest: Codable { let name: String; let kbps: Int?; let ms: Int? }
+
+    /// 不经 HTTP 直接走路由(测试用)。
+    func handle(method: String, path: String, query: [String: String] = [:], body: Data = Data()) -> (Int, Data) {
+        route(Request(method: method, path: path, query: query, body: body))
+    }
+
+    /// 局部 JSON 合并到一份 Codable 设置上(只改带了的顶层字段)。
+    private func patched<T: Codable>(_ value: T, with data: Data) -> T? {
+        guard var base = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(value))) as? [String: Any],
+              let patch = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        base.merge(patch) { _, new in new }
+        guard let merged = try? JSONSerialization.data(withJSONObject: base) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: merged)
+    }
 
     private func route(_ r: Request) -> (Int, Data) {
+        if r.path.hasPrefix("/ble") { return routeBle(r) }
+        if r.path.hasPrefix("/rtmp") { return routeRtmp(r) }
         switch (r.method, r.path) {
         case ("GET", "/status"):
-            return json(camera.snapshot())
+            return json(rig.snapshot())
         case ("GET", "/events"):
             return json(camera.events.since(Int(r.query["since"] ?? "0") ?? 0))
         case ("GET", "/faults"):
@@ -212,6 +248,75 @@ public final class ControlServer: @unchecked Sendable {
         case ("POST", "/scenario/stop"):
             runner.stop()
             return json(["ok": true])
+        default:
+            return error(404, "没有 \(r.method) \(r.path)")
+        }
+    }
+
+    private func routeBle(_ r: Request) -> (Int, Data) {
+        switch (r.method, r.path) {
+        case ("GET", "/ble"):
+            return json(rig.ble.snapshot())
+        case ("POST", "/ble/config"):
+            guard let merged = try? rig.ble.currentConfig.merged(withJSON: r.body) else {
+                return error(400, "BleCameraConfig 局部 JSON 解析失败(机型取值 \(BleCameraModel.allCases.map(\.rawValue)))")
+            }
+            return json(rig.updateBle(config: merged))
+        case ("POST", "/ble/start"):
+            rig.startBle()
+            return json(["ok": true])
+        case ("POST", "/ble/stop"):
+            rig.stopBle()
+            return json(["ok": true])
+        case ("POST", "/ble/reset"):
+            rig.ble.resetCamera()
+            return json(["ok": true])
+        default:
+            return error(404, "没有 \(r.method) \(r.path)")
+        }
+    }
+
+    private func routeRtmp(_ r: Request) -> (Int, Data) {
+        let rtmp = rig.rtmp
+        switch (r.method, r.path) {
+        case ("GET", "/rtmp/status"):
+            return json(rtmp.status())
+        case ("POST", "/rtmp/start"):
+            guard let u = decode(UrlRequest.self, r.body) else { return error(400, "需要 {\"url\": \"rtmp://主机:端口/应用/流密钥\"}") }
+            guard rtmp.start(url: u.url) else { return error(400, "地址无效: \(u.url)") }
+            return json(["ok": true])
+        case ("POST", "/rtmp/stop"):
+            rtmp.stop()
+            return json(["ok": true])
+        case ("POST", "/rtmp/pulse"):
+            guard let p = decode(RtmpPulseRequest.self, r.body) else {
+                return error(400, "需要 {\"fault\": \(RtmpFault.allCases.map(\.rawValue)), \"seconds\": N}")
+            }
+            rtmp.pulse(p.fault, seconds: p.seconds)
+            return json(["ok": true])
+        case ("POST", "/rtmp/action"):
+            guard let a = decode(RtmpActionRequest.self, r.body) else { return error(400, "需要 {\"name\": ...}") }
+            switch a.name {
+            case "drop": rtmp.dropConnection(abort: false)
+            case "abort": rtmp.dropConnection(abort: true)
+            case "bitrate":
+                guard let kbps = a.kbps else { return error(400, "bitrate 需要 kbps") }
+                rtmp.setBitrate(kbps: kbps)
+            case "jitter":
+                guard let ms = a.ms else { return error(400, "jitter 需要 ms") }
+                rtmp.setJitter(ms: ms)
+            default: return error(400, "未知动作 \(a.name)(drop / abort / bitrate / jitter)")
+            }
+            return json(["ok": true])
+        case ("POST", "/rtmp/faults/reset"):
+            rtmp.resetFaults()
+            return json(["ok": true])
+        case ("GET", "/rtmp/config"):
+            return json(rtmp.currentConfig)
+        case ("POST", "/rtmp/config"):
+            guard let c = patched(rtmp.currentConfig, with: r.body) else { return error(400, "RtmpStreamConfig 局部 JSON 解析失败") }
+            rtmp.update(config: c)
+            return json(c)
         default:
             return error(404, "没有 \(r.method) \(r.path)")
         }

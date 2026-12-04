@@ -5,7 +5,7 @@ import Foundation
 /// 一个场景 = 顺序执行的步骤。判定全部从假相机这一侧观察(App 是否握手、开预览、ACK 是否跟进)。
 ///
 /// 步骤 `do` 取值:
-/// - `mark`                 记下当前计数, 之后的 newSession / enableAgain / tcpReconnect 都相对这个点
+/// - `mark`                 记下当前计数(含 RTMP 的 publish 次数), 之后的 newSession / enableAgain / tcpReconnect / rtmpRepublished 都相对这个点
 /// - `wait`     seconds     等待
 /// - `waitFor`  condition, timeout   在 timeout 秒内等到条件成立, 否则失败
 /// - `hold`     condition, seconds   条件必须持续成立 seconds 秒, 中途不成立即失败
@@ -21,8 +21,12 @@ import Foundation
 /// - `endOutage`                     显式结束一次故障, 按当前恢复条件 / 预热处理(关 TCP、丢包这类故障用)
 /// - `moveIp`   address, seconds     相机换 IP: 离网 seconds 秒后只在 address 上监听; 不填 address 就换到同网卡的另一个地址, "*" = 所有地址
 /// - `log`      text
+/// - `rtmpPulse`   fault, seconds    RTMP 故障持续 N 秒: fault = stall / hold / dropAudio / dropVideo / refuseReconnect(不等它结束)
+/// - `rtmpDrop`    abort             RTMP 主动断开 TCP 后按正常节奏重连; abort = true 直接拆(RST), 否则正常关(FIN)
+/// - `rtmpBitrate` kbps              RTMP 改码率(编码器即时生效, 不重建会话)
 ///
 /// 条件 condition: streaming / notStreaming / clientAlive / clientGone / newSession / noNewSession / enableAgain / tcpReconnect
+///                / rtmpStreaming(RTMP 推流中) / rtmpRepublished(相对 mark, RTMP 又成功 publish 过)
 public struct Scenario: Codable {
     public var name: String
     public var description: String?
@@ -77,11 +81,18 @@ public struct ScenarioStep: Codable {
     public var recoverWithin: Double?
     public var address: String?
     public var only: [Int]?
+    /// rtmpPulse 的故障。JSON 里与相机故障共用 `fault` 键, 按步骤种类解成哪一种。
+    public var rtmpFault: RtmpFault?
+    /// rtmpDrop: true = 直接拆 TCP(RST)。
+    public var abort: Bool?
+    /// rtmpBitrate 的码率。
+    public var kbps: Int?
 
     public init(_ action: String, seconds: Double? = nil, condition: String? = nil, timeout: Double? = nil,
                 fault: PulseFault? = nil, faults: FaultPatch? = nil, config: ConfigPatch? = nil, text: String? = nil,
                 times: Int? = nil, steps: [ScenarioStep]? = nil, rounds: Int? = nil, seed: UInt64? = nil,
-                maxOutage: Double? = nil, recoverWithin: Double? = nil, address: String? = nil, only: [Int]? = nil) {
+                maxOutage: Double? = nil, recoverWithin: Double? = nil, address: String? = nil, only: [Int]? = nil,
+                rtmpFault: RtmpFault? = nil, abort: Bool? = nil, kbps: Int? = nil) {
         self.do = action
         self.seconds = seconds
         self.condition = condition
@@ -98,6 +109,63 @@ public struct ScenarioStep: Codable {
         self.recoverWithin = recoverWithin
         self.address = address
         self.only = only
+        self.rtmpFault = rtmpFault
+        self.abort = abort
+        self.kbps = kbps
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case `do`, seconds, condition, timeout, fault, faults, config, text, times, steps, rounds, seed, maxOutage,
+             recoverWithin, address, only, abort, kbps
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.do = try c.decode(String.self, forKey: .do)
+        seconds = try c.decodeIfPresent(Double.self, forKey: .seconds)
+        condition = try c.decodeIfPresent(String.self, forKey: .condition)
+        timeout = try c.decodeIfPresent(Double.self, forKey: .timeout)
+        faults = try c.decodeIfPresent(FaultPatch.self, forKey: .faults)
+        config = try c.decodeIfPresent(ConfigPatch.self, forKey: .config)
+        text = try c.decodeIfPresent(String.self, forKey: .text)
+        times = try c.decodeIfPresent(Int.self, forKey: .times)
+        steps = try c.decodeIfPresent([ScenarioStep].self, forKey: .steps)
+        rounds = try c.decodeIfPresent(Int.self, forKey: .rounds)
+        seed = try c.decodeIfPresent(UInt64.self, forKey: .seed)
+        maxOutage = try c.decodeIfPresent(Double.self, forKey: .maxOutage)
+        recoverWithin = try c.decodeIfPresent(Double.self, forKey: .recoverWithin)
+        address = try c.decodeIfPresent(String.self, forKey: .address)
+        only = try c.decodeIfPresent([Int].self, forKey: .only)
+        abort = try c.decodeIfPresent(Bool.self, forKey: .abort)
+        kbps = try c.decodeIfPresent(Int.self, forKey: .kbps)
+        // 同一个 fault 键: rtmpPulse 解成 RTMP 故障, 其它步骤解成相机故障; 认不出的名字照旧报解析失败
+        if self.do == "rtmpPulse" {
+            rtmpFault = try c.decodeIfPresent(RtmpFault.self, forKey: .fault)
+        } else {
+            fault = try c.decodeIfPresent(PulseFault.self, forKey: .fault)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(self.do, forKey: .do)
+        try c.encodeIfPresent(seconds, forKey: .seconds)
+        try c.encodeIfPresent(condition, forKey: .condition)
+        try c.encodeIfPresent(timeout, forKey: .timeout)
+        try c.encodeIfPresent(fault?.rawValue ?? rtmpFault?.rawValue, forKey: .fault)
+        try c.encodeIfPresent(faults, forKey: .faults)
+        try c.encodeIfPresent(config, forKey: .config)
+        try c.encodeIfPresent(text, forKey: .text)
+        try c.encodeIfPresent(times, forKey: .times)
+        try c.encodeIfPresent(steps, forKey: .steps)
+        try c.encodeIfPresent(rounds, forKey: .rounds)
+        try c.encodeIfPresent(seed, forKey: .seed)
+        try c.encodeIfPresent(maxOutage, forKey: .maxOutage)
+        try c.encodeIfPresent(recoverWithin, forKey: .recoverWithin)
+        try c.encodeIfPresent(address, forKey: .address)
+        try c.encodeIfPresent(only, forKey: .only)
+        try c.encodeIfPresent(abort, forKey: .abort)
+        try c.encodeIfPresent(kbps, forKey: .kbps)
     }
 }
 
@@ -131,15 +199,23 @@ public struct ScenarioState: Codable, Equatable {
 
 public final class ScenarioRunner: @unchecked Sendable {
     private let camera: FakeCamera
+    /// RTMP 步骤与条件用; nil 时那些步骤判失败。
+    private let rtmp: RtmpPublisher?
     private let queue = DispatchQueue(label: "osmosim.scenario")
     private let lock = NSLock()
     private var state = ScenarioState()
     private var cancelled = false
     private var mark = SimSnapshot()
+    private var rtmpMark = RtmpPublisherStatus()
     private var nextResultId = 1
 
-    public init(camera: FakeCamera) {
+    public init(camera: FakeCamera, rtmp: RtmpPublisher? = nil) {
         self.camera = camera
+        self.rtmp = rtmp
+    }
+
+    public convenience init(rig: SimRig) {
+        self.init(camera: rig.camera, rtmp: rig.rtmp)
     }
 
     public var currentState: ScenarioState {
@@ -157,7 +233,7 @@ public final class ScenarioRunner: @unchecked Sendable {
             self.nextResultId = 1
             self.lock.unlock()
             self.camera.events.add(.scenario, "▶ 场景开始: \(scenario.name)")
-            self.mark = self.camera.snapshot()
+            self.takeMark()
             let ok = self.runSteps(scenario.steps, depth: 0)
             self.lock.lock()
             self.state.running = false
@@ -208,7 +284,7 @@ public final class ScenarioRunner: @unchecked Sendable {
         let started = Date()
         switch step.do {
         case "mark":
-            mark = camera.snapshot()
+            takeMark()
             return true
         case "log":
             camera.events.add(.scenario, step.text ?? "")
@@ -307,10 +383,41 @@ public final class ScenarioRunner: @unchecked Sendable {
             }
             camera.moveAddress(to: target, outage: step.seconds ?? 5)
             return true
+        case "rtmpPulse", "rtmpDrop", "rtmpBitrate":
+            return runRtmpStep(step, started: started)
         default:
             record("未知步骤 \(step.do)", passed: false, detail: "", started: started)
             return false
         }
+    }
+
+    private func takeMark() {
+        mark = camera.snapshot()
+        if let rtmp { rtmpMark = rtmp.status() }
+    }
+
+    private func runRtmpStep(_ step: ScenarioStep, started: Date) -> Bool {
+        guard let rtmp else {
+            record(step.do, passed: false, detail: "没有 RTMP 推流端", started: started)
+            return false
+        }
+        switch step.do {
+        case "rtmpPulse":
+            guard let fault = step.rtmpFault else {
+                record("rtmpPulse", passed: false, detail: "缺 fault(\(RtmpFault.allCases.map(\.rawValue)))", started: started)
+                return false
+            }
+            rtmp.pulse(fault, seconds: step.seconds ?? 5)
+        case "rtmpDrop":
+            rtmp.dropConnection(abort: step.abort ?? false)
+        default:
+            guard let kbps = step.kbps else {
+                record("rtmpBitrate", passed: false, detail: "缺 kbps", started: started)
+                return false
+            }
+            rtmp.setBitrate(kbps: kbps)
+        }
+        return true
     }
 
     // MARK: - 混沌
@@ -416,7 +523,7 @@ public final class ScenarioRunner: @unchecked Sendable {
             return false
         }
         baselineMisses = 0
-        mark = camera.snapshot()
+        takeMark()
 
         let cycles = c.flapping ? 6 : 1
         let on = c.flapping ? min(c.seconds, 4) : c.seconds
@@ -519,11 +626,18 @@ public final class ScenarioRunner: @unchecked Sendable {
         case "noNewSession": return "App 没有重建会话"
         case "enableAgain": return "App 补发开预览"
         case "tcpReconnect": return "App 重连 TCP 7001(整场重来)"
+        case "rtmpStreaming": return "RTMP 推流中"
+        case "rtmpRepublished": return "RTMP 重新 publish"
         default: return c
         }
     }
 
     private func evaluate(_ c: String) -> Bool {
+        switch c {
+        case "rtmpStreaming": return rtmp?.status().state == .streaming
+        case "rtmpRepublished": return (rtmp?.status().totalPublishes ?? 0) > rtmpMark.totalPublishes
+        default: break
+        }
         let s = camera.snapshot()
         switch c {
         case "streaming": return s.streaming
@@ -540,7 +654,11 @@ public final class ScenarioRunner: @unchecked Sendable {
 
     private func summary() -> String {
         let s = camera.snapshot()
-        return "会话=\(s.sessions) 开预览=\(s.enables) TCP=\(s.tcpConnections) 在发视频=\(s.sendingVideo) ACK/s=\(s.acksPerSecond) 最近来包=\(s.lastPacketAgo.map { String(format: "%.1fs前", $0) } ?? "无") 控速停发帧=\(s.flowBlockedFrames)"
+        var text = "会话=\(s.sessions) 开预览=\(s.enables) TCP=\(s.tcpConnections) 在发视频=\(s.sendingVideo) ACK/s=\(s.acksPerSecond) 最近来包=\(s.lastPacketAgo.map { String(format: "%.1fs前", $0) } ?? "无") 控速停发帧=\(s.flowBlockedFrames)"
+        if let r = rtmp?.status(), r.state != .idle {
+            text += " RTMP=\(r.state.title) publish=\(r.publishes) 重连=\(r.reconnects)\(r.lastError.map { " 最近错误=\($0)" } ?? "")"
+        }
+        return text
     }
 
     private func sleep(_ seconds: Double) {

@@ -95,6 +95,7 @@ public final class BlePeripheral: NSObject, @unchecked Sendable {
             var s = BlePeripheralSnapshot()
             s.running = running
             s.bluetooth = Self.describe(manager?.state)
+            s.authorization = Self.describeAuthorization()
             s.advertising = advertising
             s.advertisedName = advertisedName.isEmpty ? engine.config.advertisedName : advertisedName
             s.subscribers = subscribers.count
@@ -118,9 +119,7 @@ public final class BlePeripheral: NSObject, @unchecked Sendable {
 
     private func startOnQueue() {
         guard !running else { return }
-        // 打成 .app 却没声明蓝牙用途时, 系统一碰 CoreBluetooth 就杀进程; 命令行运行时权限记在终端名下, 不受影响
-        if Bundle.main.bundleURL.pathExtension == "app",
-           Bundle.main.object(forInfoDictionaryKey: "NSBluetoothAlwaysUsageDescription") == nil {
+        if !Self.bluetoothUsageDeclared {
             events.add(.error, "BLE 没启动: Info.plist 缺 NSBluetoothAlwaysUsageDescription(见 scripts/make-app.sh)")
             return
         }
@@ -288,6 +287,24 @@ public final class BlePeripheral: NSObject, @unchecked Sendable {
 
     static func short(_ id: UUID) -> String { String(id.uuidString.prefix(8)) }
 
+    /// 打成 .app 却没声明蓝牙用途时, 系统一碰 CoreBluetooth 就杀进程; 命令行运行时权限记在终端名下, 不受影响。
+    static var bluetoothUsageDeclared: Bool {
+        Bundle.main.bundleURL.pathExtension != "app"
+            || Bundle.main.object(forInfoDictionaryKey: "NSBluetoothAlwaysUsageDescription") != nil
+    }
+
+    /// 只读权限状态, 不弹窗; 没声明用途时不去碰 CoreBluetooth。
+    static func describeAuthorization() -> String {
+        guard bluetoothUsageDeclared else { return "missingUsageDescription" }
+        switch CBPeripheralManager.authorization {
+        case .allowedAlways: return "allowedAlways"
+        case .denied: return "denied"
+        case .restricted: return "restricted"
+        case .notDetermined: return "notDetermined"
+        @unknown default: return "unknown"
+        }
+    }
+
     static func describe(_ state: CBManagerState?) -> String {
         guard let state else { return "notStarted" }
         switch state {
@@ -393,6 +410,8 @@ public struct BlePeripheralSnapshot: Codable, Equatable {
     public var running = false
     /// poweredOn / poweredOff / unauthorized / unsupported / resetting / unknown / notStarted
     public var bluetooth = "notStarted"
+    /// 蓝牙权限: allowedAlways / denied / restricted / notDetermined / missingUsageDescription(.app 缺用途说明)
+    public var authorization = "notDetermined"
     public var advertising = false
     public var advertisedName = ""
     /// 订阅了 FFF4 的 App 数(= 连着的手机数)。

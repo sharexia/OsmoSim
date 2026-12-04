@@ -29,7 +29,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// 界面状态: 每 0.25s 从引擎拉一次快照与新事件。所有改动经引擎的公开方法下发。
 @MainActor
 final class SimModel: ObservableObject {
-    let camera = FakeCamera()
+    /// 假相机 + 蓝牙外设 + RTMP 推流端, 联动在 SimRig 里做。
+    let rig = SimRig()
+    var camera: FakeCamera { rig.camera }
     let runner: ScenarioRunner
     let server: ControlServer
 
@@ -42,6 +44,15 @@ final class SimModel: ObservableObject {
     @Published var pulseSeconds: Double = 8
     @Published var rebootSeconds: Double = 10
 
+    // ── 蓝牙 / RTMP ──
+    @Published var bleSnapshot = BlePeripheralSnapshot()
+    @Published var bleConfig = BleCameraConfig()
+    @Published var rtmpStatus = RtmpPublisherStatus()
+    @Published var rtmpPreview: CGImage?
+    @Published var rtmpPulseSeconds: Double = 8
+    /// 手动推流地址(不经蓝牙时用), 填手机上 App 的 RTMP 地址。
+    @Published var rtmpUrl = ""
+
     private var lastEventId = 0
     private var timer: Timer?
     /// 刚改过的故障在这段时间内以本地值为准, 避免轮询回来的旧值把开关弹回去。
@@ -49,9 +60,10 @@ final class SimModel: ObservableObject {
     private var localFaultsUntil = Date.distantPast
 
     init() {
-        runner = ScenarioRunner(camera: camera)
-        server = ControlServer(camera: camera, runner: runner)
-        config = camera.currentConfig
+        runner = ScenarioRunner(rig: rig)
+        server = ControlServer(rig: rig, runner: runner)
+        config = rig.camera.currentConfig
+        bleConfig = rig.ble.currentConfig
         server.start()
         start()
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
@@ -59,14 +71,34 @@ final class SimModel: ObservableObject {
         }
     }
 
+    /// 启动假相机(之前开过蓝牙的话蓝牙一起起)。
     func start() {
-        camera.start()
+        rig.start()
         running = true
     }
 
+    /// 假相机、蓝牙、RTMP 三样都停。
     func stop() {
-        camera.stop()
+        rig.stop()
         running = false
+    }
+
+    func bleBinding<T>(_ keyPath: WritableKeyPath<BleCameraConfig, T>) -> Binding<T> {
+        Binding(
+            get: { self.bleConfig[keyPath: keyPath] },
+            set: { value in
+                var c = self.bleConfig
+                c[keyPath: keyPath] = value
+                self.bleConfig = self.rig.updateBle(config: c)
+            }
+        )
+    }
+
+    /// RTMP 设置的读改写(噪点等); 码率、抖动走推流端的专用方法, 有日志与提示。
+    func updateRtmp(_ change: (inout RtmpStreamConfig) -> Void) {
+        var c = rig.rtmp.currentConfig
+        change(&c)
+        rig.rtmp.update(config: c)
     }
 
     var faults: FaultState {
@@ -125,6 +157,10 @@ final class SimModel: ObservableObject {
     private func poll() {
         snapshot = camera.snapshot()
         preview = camera.preview
+        bleSnapshot = rig.ble.snapshot()
+        if bleSnapshot.config != bleConfig { bleConfig = bleSnapshot.config }
+        rtmpStatus = rig.rtmp.status()
+        rtmpPreview = rtmpStatus.state == .idle ? nil : rig.rtmp.preview
         scenario = runner.currentState
         let current = camera.currentConfig
         if current != config { config = current }

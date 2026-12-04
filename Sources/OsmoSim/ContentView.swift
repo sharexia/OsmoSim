@@ -13,6 +13,8 @@ struct ContentView: View {
             TabView {
                 ManualFaultsView().tabItem { Text("手动故障") }
                 ControlCommandsView().tabItem { Text("控制命令") }
+                BluetoothView().tabItem { Text("蓝牙") }
+                RtmpView().tabItem { Text("RTMP") }
                 ScenarioView().tabItem { Text("自动场景") }
                 EventsView().tabItem { Text("事件") }
                 SetupView().tabItem { Text("联调设置") }
@@ -39,6 +41,7 @@ struct StatusPanel: View {
                     Button(model.running ? "停止相机" : "启动相机") {
                         if model.running { model.stop() } else { model.start() }
                     }
+                    .help("停止 = 假相机、蓝牙、RTMP 一起停; 启动时之前开着的蓝牙一起起")
                 }
 
                 ZStack {
@@ -497,16 +500,20 @@ struct SetupView: View {
                 Text("Pocket 3 不发开预览 09/A8 就没有视频; Pocket 4 / Action 5 Pro 注册后就自己推预览(只控制链路上也停不掉)。变焦 1× 原始值与有无云台也按机型。")
                     .font(.caption).foregroundStyle(.secondary)
                 TextField("相机名(热点 SSID, 即身份)", text: model.configBinding(\.name))
-                Text("改名后 App 侧的 -TVUIRLDUMLSimIdentity 也要同步改。").font(.caption).foregroundStyle(.secondary)
+                Text("蓝牙身份 07/07 自动跟着改; 走启动参数时 App 侧的 -TVUIRLDUMLSimIdentity 也要同步改。").font(.caption).foregroundStyle(.secondary)
                 Stepper("分片载荷 \(model.config.fragmentPayload) 字节", value: model.configBinding(\.fragmentPayload), in: 200...1400, step: 100)
                 Stepper(String(format: "IDR 间隔 %.1f 秒", model.config.keyframeIntervalSeconds),
                         value: model.configBinding(\.keyframeIntervalSeconds), in: 0.5...10, step: 0.5)
             }
 
-            Section("App 怎么连到这台假相机(Debug 包)") {
-                Text("1. 手机和这台 Mac 在同一个局域网(手机能访问下面的地址)。")
-                Text("2. 设备列表里有一台 Pocket 3 且接入方式为 Direct; 真相机不需要开机, 蓝牙阶段会被跳过。")
-                Text("3. 用下面的启动参数启动 TVU Go:")
+            Section("App 怎么连到这台假相机(Debug 包, 走蓝牙)") {
+                Text("1. 手机和这台 Mac 在同一个局域网。")
+                Text("2. 在「蓝牙」页启动蓝牙; App 扫到 \(model.bleSnapshot.advertisedName) 后添加设备(按名字认成 \(model.config.model.title))。")
+                Text("3. 接入方式选默认(相机推 RTMP + DUML 只控制)或低延迟(DUML 720p 预览)。App 发来哪个 Wi-Fi 相机就\"加入\"哪个, 不真的入网。")
+            }
+
+            Section("备用: 不走蓝牙, 用启动参数直连(只 iOS Debug 包)") {
+                Text("设备列表里会出现一台虚拟 Pocket 3, 接入方式为 Direct, 蓝牙阶段被跳过。用下面的启动参数启动 TVU Go:")
                 ForEach(model.snapshot.localAddresses, id: \.self) { addr in
                     let ip = addr.components(separatedBy: " ").first ?? addr
                     let args = "-TVUIRLDUMLSimHost \(ip) -TVUIRLDUMLSimIdentity \(model.config.name)"
@@ -528,7 +535,9 @@ struct SetupView: View {
                 Text("curl -s localhost:\(model.server.port)/status").font(.system(.body, design: .monospaced)).textSelection(.enabled)
                 Text("curl -s -XPOST localhost:\(model.server.port)/pulse -d '{\"fault\":\"blackhole\",\"seconds\":8}'")
                     .font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                Text("无界面: OsmoSim --headless --scenario \"混沌 20 轮\"(退出码 0 = 通过)")
+                Text("curl -s localhost:\(model.server.port)/rtmp/status")
+                    .font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                Text("无界面: OsmoSim --headless --scenario \"混沌 20 轮\"(退出码 0 = 通过); 加 --ble 同时起蓝牙")
                     .font(.system(.body, design: .monospaced)).textSelection(.enabled)
             }
         }

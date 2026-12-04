@@ -4,8 +4,10 @@ import OsmoSimCore
 // 两种跑法:
 //   OsmoSim                                  打开界面(手动 + 自动)
 //   OsmoSim --list-matrix [--seed N]         列出表现矩阵用例
-//   OsmoSim --headless [--scenario <文件|内置名>] [--name <相机名>] [--port <控制口>]
+//   OsmoSim --headless [--scenario <文件|内置名>] [--name <相机名>] [--port <控制口>] [--ble]
 //                                            无界面: 起假相机与控制口; 带 --scenario 时跑完即退出, 退出码 0 = 通过
+//                                            --ble: 同时起蓝牙外设(广播 OsmoSim-<机型>-<编号>), App 经蓝牙下发推流地址后
+//                                            RTMP 跟着推; 蓝牙权限记在终端名下, 第一次会弹窗
 let arguments = CommandLine.arguments
 
 func argument(_ name: String) -> String? {
@@ -22,16 +24,17 @@ if arguments.contains("--list-matrix") {
 }
 
 if arguments.contains("--headless") {
-    let camera = FakeCamera()
-    camera.events.echoToStdout = true
+    let rig = SimRig()
+    rig.events.echoToStdout = true
     if let name = argument("--name") {
-        var c = camera.currentConfig
+        var c = rig.camera.currentConfig
         c.name = name
-        camera.update(config: c)
+        rig.camera.update(config: c)
     }
-    let runner = ScenarioRunner(camera: camera)
-    let server = ControlServer(camera: camera, runner: runner, port: UInt16(argument("--port") ?? "") ?? 8730)
-    camera.start()
+    let runner = ScenarioRunner(rig: rig)
+    let server = ControlServer(rig: rig, runner: runner, port: UInt16(argument("--port") ?? "") ?? 8730)
+    rig.start()
+    if arguments.contains("--ble") { rig.startBle() }
     server.start()
     if let target = argument("--scenario") {
         let scenario: Scenario?
