@@ -47,6 +47,10 @@ public final class FakeCamera: @unchecked Sendable {
         var ackedVideoSeq: UInt16?
         /// App 还没 ACK 过视频时, 按 ACK 控速用这个当"已确认"起点。
         let ackBase: UInt16
+        /// App 订阅了的状态键(00/99), 以及每个键最近推出去的值(没变就不再推, 同真机)。
+        var subscribedKeys: Set<String> = []
+        var pushedStatus: [String: Data] = [:]
+        var statusPushSeq: UInt32 = 0
     }
     private var session: Session?
     private let startedAt = Date()
@@ -329,6 +333,17 @@ public final class FakeCamera: @unchecked Sendable {
             self.control = CameraControl(model: self.config.model)
             self.refreshOverlay()
             self.events.add(.command, "相机控制状态复位(\(self.config.model.title) 默认值)")
+            self.pushStatus()
+        }
+    }
+
+    /// 在相机上直接调 EV / 白平衡 / 变焦(不经 App), 订阅了的状态随之推给 App。
+    public func adjustOnCamera(_ a: CameraAdjustment) {
+        queue.async {
+            guard let text = self.control.adjustOnCamera(a) else { return }
+            self.refreshOverlay()
+            self.events.add(.command, "在相机上调整: \(text)")
+            self.pushStatus()
         }
     }
 
@@ -717,6 +732,12 @@ public final class FakeCamera: @unchecked Sendable {
                 loggedSubscribe = true
                 events.add(.command, "App 订阅状态键 00/99")
             }
+            // 真机注册后把订阅的键全推一遍: 记下键名, 模拟了的立刻推当前值
+            if let key = Self.subscribedKey(frame.payload), var s = session {
+                s.subscribedKeys.insert(key)
+                session = s
+                pushStatus()
+            }
         case (0x03, 0xDA):
             break
         case (0x02, 0x09):
@@ -747,6 +768,49 @@ public final class FakeCamera: @unchecked Sendable {
         recordControl(frame, result)
         refreshOverlay()
         if let payload = result.reply { reply(to: frame, payload: payload, extraDelayMs: result.delayMs) }
+        pushStatus()
+    }
+
+    /// 订阅请求 00/99 里的键名: 02 02 00 00 | u32 订阅号 | 00×3 | u16 总长 | u16 键名长 | 键名 | 00×4。
+    static func subscribedKey(_ payload: Data) -> String? {
+        let p = [UInt8](payload)
+        guard p.count >= 16, p[0] == 0x02, p[1] == 0x02 else { return nil }
+        let length = Int(p[13]) | Int(p[14]) << 8
+        guard length > 0, length < 80, 15 + length <= p.count else { return nil }
+        return String(bytes: p[15..<(15 + length)], encoding: .utf8)
+    }
+
+    /// 订阅了、模拟了、值和上次推的不一样的状态键, 各推一条(App 订阅时、控制命令改了参数、在相机上调了之后)。
+    /// 走 0x01 数据包: 26 字节前缀 + u16 帧长 + DUML 帧(相机 0x28 → App, 00/99 请求帧), 与 App 的解析一致。
+    private func pushStatus() {
+        guard var s = session, s.registered else { return }
+        var pushed: [String] = []
+        for key in ControlState.simulatedStatusKeys where s.subscribedKeys.contains(key) {
+            guard let value = control.state.statusValue(for: key), s.pushedStatus[key] != value else { continue }
+            s.pushedStatus[key] = value
+            s.statusPushSeq &+= 1
+            var payload = Data([0x02, 0x06, 0x00, 0x00])
+            payload.appendU32LE(s.statusPushSeq)
+            payload.append(contentsOf: [0x00, 0x00, 0x00])
+            let name = Data(key.utf8)
+            payload.appendU16LE(UInt16(2 + name.count + 6 + 2 + value.count))
+            payload.appendU16LE(UInt16(name.count))
+            payload.append(name)
+            payload.append(Data(count: 6))
+            payload.appendU16LE(UInt16(value.count))
+            payload.append(value)
+            let frame = DumlFrame(sender: DUMLAddress.dm368Id1, receiver: DUMLAddress.app, seq: UInt16(truncatingIfNeeded: s.statusPushSeq),
+                                  flags: 0x40, cmdSet: 0x00, cmdId: 0x99, payload: payload).encode()
+            var body = Data(count: 26)
+            body.appendU16LE(UInt16(frame.count))
+            body.append(frame)
+            send(Transport.packet(type: .telemetry, session: s.id, seq: 0x0100, payload: body), flow: s.flow)
+            pushed.append(key)
+        }
+        session = s
+        if !pushed.isEmpty {
+            events.add(.command, "推送状态 \(pushed.joined(separator: ", ")): \(control.state.evText) · WB \(control.state.whiteBalanceText) · 变焦 \(control.state.zoomText)")
+        }
     }
 
     /// 连续相同的命令(App 心跳查询)和摇杆 25 Hz 连发合并成一条, 免得刷掉别的记录; 只有新起一条时才写事件。

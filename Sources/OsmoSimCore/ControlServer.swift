@@ -14,6 +14,7 @@ import Network
 ///   POST /config        ConfigPatch    含机型 {"model":"pocket3"|"pocket4"|"action5Pro"}
 ///   GET  /control?since=<id>           相机参数 / 云台状态 + 收到的控制命令(增量)
 ///   POST /control/reset                相机参数 / 云台回到机型默认值
+///   POST /control/adjust {"evThirds":3,"whiteBalanceKelvin":5600,"zoom":2} 在相机上直接调(不经 App), 订阅了的状态推给 App
 ///   控制命令的故障(controlReplyDelayMs / controlDropReplies / controlErrorCode / controlStuck)走 POST /faults
 ///   GET  /scenarios                    内置场景名
 ///   POST /scenario      Scenario JSON  开跑自定义场景
@@ -221,6 +222,10 @@ public final class ControlServer: @unchecked Sendable {
             return json(camera.controlReport(since: Int(r.query["since"] ?? "0") ?? 0))
         case ("POST", "/control/reset"):
             camera.resetControl()
+            return json(["ok": true])
+        case ("POST", "/control/adjust"):
+            guard let a = decode(CameraAdjustment.self, r.body) else { return error(400, "CameraAdjustment JSON 解析失败") }
+            camera.adjustOnCamera(a)
             return json(["ok": true])
         case ("GET", "/config"):
             return json(camera.currentConfig)

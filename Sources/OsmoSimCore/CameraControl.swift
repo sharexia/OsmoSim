@@ -582,3 +582,85 @@ extension Data {
         self.init(bytes)
     }
 }
+
+// MARK: - 状态推送(00/99)
+
+/// 相机按订阅推给 App 的状态值。真机注册后会把订阅的键全推一遍, 之后值变了再推; App 据此读回变焦、EV、白平衡。
+/// 字节布局取自 OpenCine(cam_expo_param / cam_image_effect)与 Osmosis(cam_lens_state 66 字节), 没有我们自己的抓包:
+/// - cam_lens_state: 偏移 14 是变焦原始值(u16, 与 02/B8 同单位)。
+/// - cam_expo_param: 偏移 6 是 EV(与 02/2E 同编码), 7 是曝光模式(1 自动 / 4 手动)。
+/// - cam_image_effect: 偏移 4 是白平衡模式(0 自动 / 6 自定义), 自定义时 5~6 是 K/100(u16); 自动时 5 是相机实测色温 K/100。
+extension ControlState {
+    public static let statusLensState = "cam_lens_state"
+    public static let statusExpoParam = "cam_expo_param"
+    public static let statusImageEffect = "cam_image_effect"
+    public static let simulatedStatusKeys = [statusLensState, statusExpoParam, statusImageEffect]
+
+    /// 这个键现在该推的值; 不模拟的键返回 nil。
+    public func statusValue(for key: String) -> Data? {
+        switch key {
+        case Self.statusLensState:
+            var v = Data(count: 66)
+            v[14] = UInt8(zoomRaw & 0xFF)
+            v[15] = UInt8(zoomRaw >> 8)
+            return v
+        case Self.statusExpoParam:
+            var v = Data(count: 46)
+            v[6] = ev
+            v[7] = exposureMode
+            return v
+        case Self.statusImageEffect:
+            var v = Data(count: 16)
+            v[4] = whiteBalanceMode
+            v[5] = whiteBalanceMode == 6 ? whiteBalanceK100 : 55   // 自动: 实测约 5500K
+            v[6] = 0
+            return v
+        default:
+            return nil
+        }
+    }
+}
+
+/// 在相机上直接调(用户按相机自己的按键 / 触屏), 不经 App。用来测 App 的读回是否跟上。
+public struct CameraAdjustment: Codable, Equatable {
+    /// EV, 1/3 档(-9~+9)。
+    public var evThirds: Int?
+    /// 白平衡: 0 = 自动, 否则色温 K(2000~10000, 取整到 100)。
+    public var whiteBalanceKelvin: Int?
+    /// 变焦倍率(1 = 1×)。
+    public var zoom: Double?
+
+    public init(evThirds: Int? = nil, whiteBalanceKelvin: Int? = nil, zoom: Double? = nil) {
+        self.evThirds = evThirds
+        self.whiteBalanceKelvin = whiteBalanceKelvin
+        self.zoom = zoom
+    }
+}
+
+extension CameraControl {
+    /// 按相机上的操作改状态, 返回一句说明; 什么都没带返回 nil。
+    public mutating func adjustOnCamera(_ a: CameraAdjustment) -> String? {
+        var parts: [String] = []
+        if let thirds = a.evThirds {
+            let clamped = max(-9, min(9, thirds))
+            state.ev = UInt8(0x10 + clamped)
+            parts.append(state.evText)
+        }
+        if let kelvin = a.whiteBalanceKelvin {
+            if kelvin <= 0 {
+                state.whiteBalanceMode = 0
+            } else {
+                state.whiteBalanceMode = 6
+                state.whiteBalanceK100 = UInt8(max(20, min(100, (kelvin + 50) / 100)))
+            }
+            parts.append("WB \(state.whiteBalanceText)")
+        }
+        if let zoom = a.zoom {
+            let raw = (Double(state.model.zoomUnit) * max(1, zoom)).rounded()
+            state.zoomRaw = UInt16(min(3000, raw))
+            parts.append("变焦 \(state.zoomText)")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+

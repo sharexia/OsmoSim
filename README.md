@@ -228,11 +228,18 @@ curl -s -XPOST localhost:8730/rtmp/config -d '{"noise":false}'                  
 ```bash
 curl -s "localhost:8730/control?since=0"            # 相机状态 + 收到的控制命令
 curl -s -XPOST localhost:8730/control/reset          # 参数 / 云台回到机型默认值
+curl -s -XPOST localhost:8730/control/adjust -d '{"evThirds":3,"whiteBalanceKelvin":5600,"zoom":2}'   # 在相机上直接调(不经 App)
 curl -s -XPOST localhost:8730/config -d '{"model":"pocket4"}'
 curl -s -XPOST localhost:8730/faults -d '{"controlStuck":true}'
 ```
 
-没模拟的：状态推送（`cam_expo_param` 等，App 现在只在 Debug 探针里看）；Pocket 4 的预览实为 H.265，这里仍出 H.264。
+- **状态推送**（00/99，2026-12-10 起）：App 订阅了哪个键就记下，模拟了的三个键立刻推当前值，之后控制命令改了参数、或在相机上直接调了（`POST /control/adjust`）再推变了的那个，同一个值不重推（同真机）。新会话重新订阅时全部重推。
+  - `cam_lens_state`（66 字节）：偏移 14 是变焦原始值。
+  - `cam_expo_param`（46 字节）：偏移 6 是 EV（与 `02/2E` 同编码），7 是曝光模式。
+  - `cam_image_effect`（16 字节）：偏移 4 是白平衡模式（0 自动 / 6 自定义），自定义时 5~6 是 K/100，自动时 5 是"实测色温"55。
+  - 布局取自 OpenCine / Osmosis，没有我们自己的抓包；推送走 `0x01` 数据包（26 字节前缀 + 帧长 + 相机 `0x28` 发出的 `00/99` 请求帧）。其余订阅键不推。
+
+没模拟的：Pocket 4 的预览实为 H.265，这里仍出 H.264。
 
 ## 判定从哪一侧看
 
